@@ -1,0 +1,49 @@
+// kv-fabric/replication/raft_messages.ae
+
+// --- Raft Messages ---
+
+message RequestVote {
+    term: long,
+    candidate_id: string,
+    last_log_index: long,
+    last_log_term: long
+}
+
+message RequestVoteResponse {
+    term: long,
+    vote_granted: bool
+}
+
+message AppendEntries {
+    term: long,
+    leader_id: string,
+    prev_log_index: long,
+    prev_log_term: long,
+    entries: ptr, // std.list of LogEntry*
+    leader_commit: long
+}
+
+message AppendEntriesResponse {
+    term: long,
+    success: bool,
+    match_index: long
+}
+
+struct LogEntry {
+    term: long,
+    index: long,
+    data: string
+}
+
+// Internal triggers
+message ElectionTimeout {}
+message HeartbeatTimeout {}
+
+// External API messages (matching what we used in consistency tests)
+message RaftStatusRequest { reply_to: ptr, context: ptr }
+message RaftStatusResponse { applied_index: long, commit_index: long, is_leader: bool, leader_id: string, context: ptr }
+message RaftConfirmLeadership { reply_to: ptr, context: ptr }
+message RaftConfirmOk { context: ptr }
+message RaftConfirmErr { err: string, context: ptr }
+message RaftPropose { data: string, reply_to: ptr, context: ptr }
+message RaftProposeOk { index: long, context: ptr }

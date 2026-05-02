@@ -1,0 +1,507 @@
+// kv_fabric.ae
+
+import std.collections
+import std.string
+import std.os
+import std.list
+import std.map
+import std.json
+import std.http
+
+// --- Types ---
+
+struct Version {
+    num: long,
+    val: string,
+    ts: string,
+    txn_id: long,
+    is_deleted: bool
+}
+
+struct PutOptions {
+    ttl_ms: long,
+    if_version: long,
+    consistency: int,
+    log_index: long
+}
+
+struct GetOptions {
+    consistency: int,
+    min_version: long,
+    session_token: string
+}
+
+struct GetResult {
+    value: string,
+    version: long,
+    written_at: string,
+    from_node: string,
+    is_stale: bool,
+    lag_ms: long
+}
+
+struct EngineStats {
+    total_keys: long,
+    total_versions: long,
+    oldest_version: long,
+    gc_cycles_total: long,
+    bytes_total: long
+}
+
+struct DeleteOptions {
+    if_version: long,
+    consistency: int
+}
+
+const CONSISTENCY_STRONG = 0
+const CONSISTENCY_EVENTUAL = 1
+const CONSISTENCY_READ_YOUR_WRITES = 2
+const CONSISTENCY_MONOTONIC = 3
+
+struct ConsistencyContext {
+    key: string,
+    val: string,
+    opts_get: GetOptions,
+    opts_put: PutOptions,
+    reply_to: ptr,
+    orig_context: ptr,
+    http_res: ptr
+}
+
+struct ErrNotCaughtUp {
+    mode: string,
+    required_version: long,
+    current_version: long
+}
+
+struct SessionToken {
+    node_id: string,
+    write_version: long,
+    issued_at: string
+}
+
+// --- Messages ---
+
+message Init { node_id: string, store_ref: ptr, raft_ref: ptr, tracker_ref: ptr }
+message InitRouter { strong_ref: ptr, eventual_ref: ptr, ryw_ref: ptr, monotonic_ref: ptr }
+
+message Put { key: string, val: string, opts: PutOptions, reply_to: ptr, context: ptr }
+message PutResultOk { ver: long, applied_at: string, context: ptr }
+message PutResultErr { err: string, context: ptr }
+
+message Get { key: string, opts: GetOptions, reply_to: ptr, context: ptr }
+message GetResultOk { res_ptr: ptr, context: ptr }
+
+message Delete { key: string, opts: DeleteOptions, reply_to: ptr, context: ptr }
+message DeleteResultOk { context: ptr }
+message DeleteResultErr { err: string, context: ptr }
+
+message ConsistencyGet { key: string, opts: GetOptions, reply_to: ptr, context: ptr }
+message ConsistencyResultOk { res_ptr: ptr, context: ptr }
+message ConsistencyResultErr { err: string, context: ptr }
+message ConsistencyResultNotCaughtUp { details_ptr: ptr, context: ptr }
+
+message RaftPropose { data: string, reply_to: ptr, context: ptr }
+message RaftProposeOk { index: long, context: ptr }
+message RaftStatusRequest { reply_to: ptr, context: ptr }
+message RaftStatusResponse { applied_index: long, commit_index: long, is_leader: bool, leader_id: string, context: ptr }
+message RaftConfirmLeadership { reply_to: ptr, context: ptr }
+message RaftConfirmOk { context: ptr }
+message RaftConfirmErr { err: string, context: ptr }
+
+message RaftInit { node_id: string, is_leader: bool }
+
+// --- Helpers ---
+
+extern malloc(size: int) -> ptr
+extern free(p: ptr)
+
+alloc_consistency_context(key: string, opts: GetOptions, reply_to: ptr, orig_context: ptr) : ptr {
+    p = malloc(256)
+    ctx = p as *ConsistencyContext
+    ctx.key = string.copy(key)
+    ctx.opts_get = opts
+    ctx.reply_to = reply_to
+    ctx.orig_context = orig_context
+    ctx.http_res = 0
+    return p
+}
+
+alloc_put_context(key: string, val: string, opts: PutOptions, reply_to: ptr, orig_context: ptr) : ptr {
+    p = malloc(256)
+    ctx = p as *ConsistencyContext
+    ctx.key = string.copy(key)
+    ctx.val = string.copy(val)
+    ctx.opts_put = opts
+    ctx.reply_to = reply_to
+    ctx.orig_context = orig_context
+    ctx.http_res = 0
+    return p
+}
+
+alloc_get_result() : ptr {
+    p = malloc(128)
+    res = p as *GetResult
+    res.value = ""
+    res.version = 0
+    res.written_at = ""
+    res.from_node = ""
+    res.is_stale = false
+    res.lag_ms = 0
+    return p
+}
+
+// --- Store Actor ---
+
+actor MVCCActor {
+    state e_data = map.new()
+    state e_keys = list.new()
+    state e_total_keys = 0
+    state e_total_versions = 0
+    state e_node_id = ""
+
+    receive {
+        Init(node_id, store_ref, raft_ref, tracker_ref) -> {
+            e_node_id = string.copy(node_id)
+        }
+
+        Put(key, val, opts, reply_to, context) -> {
+            v_list = map.get_raw(e_data, key)
+            if v_list == null {
+                v_list = list.new()
+                map.put(e_data, key, v_list)
+                list.add(e_keys, string.copy(key))
+                e_total_keys = e_total_keys + 1
+            }
+            p = malloc(64)
+            v = p as *Version
+            v.num = opts.log_index
+            v.val = string.copy(val)
+            v.ts = os.now_utc_iso8601()
+            v.is_deleted = false
+            list.add(v_list, p)
+            e_total_versions = e_total_versions + 1
+            reply_to ! PutResultOk { ver: v.num, applied_at: string.copy(v.ts), context: context }
+        }
+
+        Get(key, opts, reply_to, context) -> {
+            res_p = alloc_get_result()
+            res = res_p as *GetResult
+            res.from_node = string.copy(e_node_id)
+
+            v_list = map.get_raw(e_data, key)
+            if v_list == null {
+                reply_to ! GetResultOk { res_ptr: res_p, context: context }
+                return
+            }
+            sz = list.size(v_list)
+            if sz == 0 {
+                reply_to ! GetResultOk { res_ptr: res_p, context: context }
+                return
+            }
+            v_p = list.get_raw(v_list, sz - 1)
+            v = v_p as *Version
+            res.value = string.copy(v.val)
+            res.version = v.num
+            res.written_at = string.copy(v.ts)
+
+            reply_to ! GetResultOk { res_ptr: res_p, context: context }
+        }
+    }
+}
+
+// --- Raft Actor (Mock) ---
+
+actor RaftActor {
+    state r_node_id = ""
+    state r_is_leader = false
+    state r_applied_index = 0
+    state r_commit_index = 0
+
+    receive {
+        RaftInit(node_id, is_leader) -> {
+            r_node_id = string.copy(node_id)
+            r_is_leader = is_leader
+        }
+
+        RaftStatusRequest(reply_to, context) -> {
+            reply_to ! RaftStatusResponse {
+                applied_index: r_applied_index,
+                commit_index: r_commit_index,
+                is_leader: r_is_leader,
+                leader_id: string.copy(r_node_id),
+                context: context
+            }
+        }
+
+        RaftConfirmLeadership(reply_to, context) -> {
+            if r_is_leader == true {
+                reply_to ! RaftConfirmOk { context: context }
+            } else {
+                reply_to ! RaftConfirmErr { err: "not leader", context: context }
+            }
+        }
+
+        RaftPropose(data, reply_to, context) -> {
+            r_commit_index = r_commit_index + 1
+            r_applied_index = r_applied_index + 1
+            reply_to ! RaftProposeOk { index: r_commit_index, context: context }
+        }
+    }
+}
+
+// --- Consistency Actors ---
+
+actor EventualReader {
+    state er_node_id = ""
+    state er_store = null
+    receive {
+        Init(node_id, store_ref, raft_ref, tracker_ref) -> {
+            er_node_id = string.copy(node_id)
+            er_store = store_ref
+        }
+        ConsistencyGet(key, opts, reply_to, context) -> {
+            ctx_p = alloc_consistency_context(key, opts, reply_to, context)
+            er_store ! Get { key: key, opts: opts, reply_to: self, context: ctx_p }
+        }
+        GetResultOk(res_ptr, context) -> {
+            ctx = context as *ConsistencyContext
+            res = res_ptr as *GetResult
+            res.from_node = string.copy(er_node_id)
+            ctx.reply_to ! ConsistencyResultOk { res_ptr: res_ptr, context: ctx.orig_context }
+        }
+    }
+}
+
+actor StrongReader {
+    state sr_node_id = ""
+    state sr_store = null
+    state sr_raft = null
+    receive {
+        Init(node_id, store_ref, raft_ref, tracker_ref) -> {
+            sr_node_id = string.copy(node_id)
+            sr_store = store_ref
+            sr_raft = raft_ref
+        }
+        ConsistencyGet(key, opts, reply_to, context) -> {
+            ctx_p = alloc_consistency_context(key, opts, reply_to, context)
+            sr_raft ! RaftConfirmLeadership { reply_to: self, context: ctx_p }
+        }
+        RaftConfirmOk(context) -> {
+            ctx = context as *ConsistencyContext
+            sr_store ! Get { key: ctx.key, opts: ctx.opts_get, reply_to: self, context: context }
+        }
+        RaftConfirmErr(err, context) -> {
+            ctx = context as *ConsistencyContext
+            ctx.reply_to ! ConsistencyResultErr { err: string.copy(err), context: ctx.orig_context }
+        }
+        GetResultOk(res_ptr, context) -> {
+            ctx = context as *ConsistencyContext
+            res = res_ptr as *GetResult
+            res.from_node = string.copy(sr_node_id)
+            ctx.reply_to ! ConsistencyResultOk { res_ptr: res_ptr, context: ctx.orig_context }
+        }
+    }
+}
+
+actor MonotonicReader {
+    state mr_node_id = ""
+    state mr_store = null
+    state mr_raft = null
+    receive {
+        Init(node_id, store_ref, raft_ref, tracker_ref) -> {
+            mr_node_id = string.copy(node_id)
+            mr_store = store_ref
+            mr_raft = raft_ref
+        }
+        ConsistencyGet(key, opts, reply_to, context) -> {
+            ctx_p = alloc_consistency_context(key, opts, reply_to, context)
+            if opts.min_version > 0 {
+                mr_raft ! RaftStatusRequest { reply_to: self, context: ctx_p }
+            } else {
+                mr_store ! Get { key: key, opts: opts, reply_to: self, context: ctx_p }
+            }
+        }
+        RaftStatusResponse(applied_index, commit_index, is_leader, leader_id, context) -> {
+            ctx = context as *ConsistencyContext
+            if applied_index < ctx.opts_get.min_version {
+                details_p = malloc(64); d = details_p as *ErrNotCaughtUp
+                d.mode = "monotonic"; d.required_version = ctx.opts_get.min_version; d.current_version = applied_index
+                ctx.reply_to ! ConsistencyResultNotCaughtUp { details_ptr: details_p, context: ctx.orig_context }
+                return
+            }
+            mr_store ! Get { key: ctx.key, opts: ctx.opts_get, reply_to: self, context: context }
+        }
+        GetResultOk(res_ptr, context) -> {
+            ctx = context as *ConsistencyContext
+            res = res_ptr as *GetResult
+            res.from_node = string.copy(mr_node_id)
+            ctx.reply_to ! ConsistencyResultOk { res_ptr: res_ptr, context: ctx.orig_context }
+        }
+    }
+}
+
+actor RYWReader {
+    state ryw_node_id = ""
+    state ryw_store = null
+    state ryw_raft = null
+    receive {
+        Init(node_id, store_ref, raft_ref, tracker_ref) -> {
+            ryw_node_id = string.copy(node_id)
+            ryw_store = store_ref
+            ryw_raft = raft_ref
+        }
+        ConsistencyGet(key, opts, reply_to, context) -> {
+            ctx_p = alloc_consistency_context(key, opts, reply_to, context)
+            if opts.session_token != "" {
+                // Simplified: assuming session_token is just the version number as string
+                ver = 0 // Todo: parse from token
+                ryw_raft ! RaftStatusRequest { reply_to: self, context: ctx_p }
+            } else {
+                ryw_store ! Get { key: key, opts: opts, reply_to: self, context: ctx_p }
+            }
+        }
+        RaftStatusResponse(applied_index, commit_index, is_leader, leader_id, context) -> {
+            ctx = context as *ConsistencyContext
+            // logic to check applied_index >= required_version from token
+            ryw_store ! Get { key: ctx.key, opts: ctx.opts_get, reply_to: self, context: context }
+        }
+        GetResultOk(res_ptr, context) -> {
+            ctx = context as *ConsistencyContext
+            res = res_ptr as *GetResult
+            res.from_node = string.copy(ryw_node_id)
+            ctx.reply_to ! ConsistencyResultOk { res_ptr: res_ptr, context: ctx.orig_context }
+        }
+    }
+}
+
+actor ConsistencyRouter {
+    state cr_strong = null
+    state cr_eventual = null
+    state cr_ryw = null
+    state cr_monotonic = null
+    receive {
+        InitRouter(strong_ref, eventual_ref, ryw_ref, monotonic_ref) -> {
+            cr_strong = strong_ref
+            cr_eventual = eventual_ref
+            cr_ryw = ryw_ref
+            cr_monotonic = monotonic_ref
+        }
+        ConsistencyGet(key, opts, reply_to, context) -> {
+            target = cr_strong
+            if opts.consistency == CONSISTENCY_EVENTUAL { target = cr_eventual }
+            else if opts.consistency == CONSISTENCY_READ_YOUR_WRITES { target = cr_ryw }
+            else if opts.consistency == CONSISTENCY_MONOTONIC { target = cr_monotonic }
+            target ! ConsistencyGet { key: key, opts: opts, reply_to: reply_to, context: context }
+        }
+    }
+}
+
+// --- Replication Actor ---
+
+actor LeaderReplicator {
+    state lr_store = null
+    state lr_raft = null
+    receive {
+        Init(node_id, store_ref, raft_ref, tracker_ref) -> {
+            lr_store = store_ref
+            lr_raft = raft_ref
+        }
+        Put(key, val, opts, reply_to, context) -> {
+            ctx_p = alloc_put_context(key, val, opts, reply_to, context)
+            lr_raft ! RaftPropose { data: key, reply_to: self, context: ctx_p }
+        }
+        RaftProposeOk(index, context) -> {
+            ctx = context as *ConsistencyContext
+            p_opts = ctx.opts_put
+            p_opts.log_index = index
+            lr_store ! Put { key: ctx.key, val: ctx.val, opts: p_opts, reply_to: ctx.reply_to, context: ctx.orig_context }
+        }
+    }
+}
+
+// --- Server Actor ---
+
+actor FabricServer {
+    state fs_router = null
+    state fs_replicator = null
+
+    receive {
+        InitServer(router_ref, replicator_ref) -> {
+            fs_router = router_ref
+            fs_replicator = replicator_ref
+        }
+
+        HttpRequest(req, res) -> {
+            m = http.request_method(req)
+            p = http.request_path(req)
+
+            if m == "GET" {
+                key = "k1" // Todo: Extract from path
+                opts = GetOptions { consistency: CONSISTENCY_EVENTUAL, min_version: 0, session_token: "" }
+                h = spawn(HttpHandler())
+                h ! HandleGet { router: fs_router, key: key, opts: opts, res: res }
+            } else if m == "PUT" {
+                key = "k1"
+                v = http.request_body(req)
+                opts = PutOptions { ttl_ms: 0, if_version: 0, consistency: CONSISTENCY_STRONG, log_index: 0 }
+                h = spawn(HttpHandler())
+                h ! HandlePut { replicator: fs_replicator, key: key, val: v, opts: opts, res: res }
+            }
+        }
+    }
+}
+
+message HandleGet { router: ptr, key: string, opts: GetOptions, res: ptr }
+message HandlePut { replicator: ptr, key: string, val: string, opts: PutOptions, res: ptr }
+
+actor HttpHandler {
+    state h_res = null
+
+    receive {
+        HandleGet(router, key, opts, res) -> {
+            h_res = res
+            router ! ConsistencyGet { key: key, opts: opts, reply_to: self, context: 0 }
+        }
+
+        HandlePut(replicator, key, val, opts, res) -> {
+            h_res = res
+            replicator ! Put { key: key, val: val, opts: opts, reply_to: self, context: 0 }
+        }
+
+        ConsistencyResultOk(res_ptr, context) -> {
+            res = res_ptr as *GetResult
+            http.response_set_status(h_res, 200)
+            http.response_set_body(h_res, res.value)
+        }
+
+        PutResultOk(ver, applied_at, context) -> {
+            http.response_set_status(h_res, 200)
+            http.response_set_body(h_res, "OK")
+        }
+
+        ConsistencyResultErr(err, context) -> {
+            http.response_set_status(h_res, 500)
+            http.response_set_body(h_res, err)
+        }
+
+        PutResultErr(err, context) -> {
+            http.response_set_status(h_res, 500)
+            http.response_set_body(h_res, err)
+        }
+
+        ConsistencyResultNotCaughtUp(details_ptr, context) -> {
+            http.response_set_status(h_res, 503)
+            http.response_set_body(h_res, "Not Caught Up")
+        }
+    }
+}
+
+message InitServer { router_ref: ptr, replicator_ref: ptr }
+message HttpRequest { req: ptr, res: ptr }
+
+// --- Main ---
+
+main() {
+    println("KV Fabric implementation consolidated.")
+}

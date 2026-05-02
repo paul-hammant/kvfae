@@ -1,0 +1,38 @@
+// consistency/eventual.ae
+
+import std.string
+import store.engine
+import consistency.mode
+
+actor EventualReaderActor {
+    state node_id = ""
+    state engine = null
+    state raft = null
+    state tracker = null
+
+    receive {
+        Init(id, engine_ref, raft_ref, tracker_ref) -> {
+            node_id = string.copy(id)
+            engine = engine_ref
+            raft = raft_ref
+            tracker = tracker_ref
+        }
+
+        ConsistencyGet(key, opts, reply_to) -> {
+            // Note: In a real system, we'd query raft and tracker for lag.
+            // For now, let's assume we can ask them via messages or they are stubs.
+
+            // Simplified: just get from engine
+            engine ! Get { key: key, opts: opts, reply_to: self }
+            // Wait, we need to handle the reply from engine and then reply to original asker.
+            // This suggests the reader itself should be stateless or track pending requests.
+            // Since Aether doesn't have easy 'await', we can use a per-request actor or state map.
+        }
+
+        GetResultOk(res) -> {
+            // How do we know who to reply to?
+            // We should have passed the original reply_to in the engine Get request.
+            // Let's update MVCCActor messages to support this or use a context struct.
+        }
+    }
+}

@@ -1,0 +1,515 @@
+// kv-fabric/store.ae
+
+import std.collections
+import std.string
+import std.os
+import std.list
+import std.map
+import std.json
+
+// --- Types ---
+
+struct Version {
+    num: long,
+    val: string,
+    ts: string,
+    txn_id: long,
+    is_deleted: bool
+}
+
+struct PutOptions {
+    ttl_ms: long,
+    if_version: long,
+    consistency: int,
+    log_index: long
+}
+
+struct GetOptions {
+    consistency: int,
+    min_version: long,
+    session_token: string
+}
+
+struct GetResult {
+    value: string,
+    version: long,
+    written_at: string,
+    from_node: string,
+    is_stale: bool,
+    lag_ms: long
+}
+
+struct EngineStats {
+    total_keys: long,
+    total_versions: long,
+    oldest_version: long,
+    gc_cycles_total: long,
+    bytes_total: long
+}
+
+struct DeleteOptions {
+    if_version: long,
+    consistency: int
+}
+
+struct SnapshotEntry {
+    key: string,
+    val: string,
+    ver: long,
+    ts: string
+}
+
+const CONSISTENCY_STRONG = 0
+const CONSISTENCY_EVENTUAL = 1
+const CONSISTENCY_READ_YOUR_WRITES = 2
+const CONSISTENCY_MONOTONIC = 3
+
+// --- Messages ---
+
+message Init { node_id: string }
+message Put { key: string, val: string, opts: PutOptions, reply_to: ptr, context: ptr }
+message PutResultOk { ver: long, applied_at: string, context: ptr }
+message PutResultErr { err: string, context: ptr }
+message Get { key: string, opts: GetOptions, reply_to: ptr, context: ptr }
+message GetResultOk { res_val: GetResult, context: ptr }
+message Delete { key: string, opts: DeleteOptions, reply_to: ptr, context: ptr }
+message DeleteResultOk { context: ptr }
+message DeleteResultErr { err: string, context: ptr }
+message StatsRequest { reply_to: ptr }
+message StatsResponse { stats: EngineStats }
+message GCRequest { horizon: long, reply_to: ptr }
+message GCResponse { collected: long, bytes_freed: long }
+message SnapshotRequest { reply_to: ptr }
+message SnapshotResponse { data: string, version: long }
+message ApplySnapshot { data: string, reply_to: ptr }
+message ApplySnapshotOk {}
+
+// --- Actor ---
+
+extern malloc(size: int) -> ptr
+extern free(p: ptr)
+
+actor MVCCActor {
+    state e_data = map.new()
+    state e_keys = list.new() // Keep track of keys for iteration
+    state e_total_keys = 0
+    state e_total_versions = 0
+    state e_oldest_version = 0
+    state e_gc_cycles_total = 0
+    state e_bytes_total = 0
+    state e_node_id = ""
+    state e_gc_horizon = 0
+
+    receive {
+        Init(node_id) -> {
+            e_node_id = string.copy(node_id)
+        }
+
+        Put(key, val, opts, reply_to, context) -> {
+            v_list = map.get_raw(e_data, key)
+            if v_list == null {
+                v_list = list.new()
+                map.put(e_data, key, v_list)
+                list.add(e_keys, string.copy(key))
+                e_total_keys = e_total_keys + 1
+            }
+
+            if opts.if_version != 0 {
+                sz = list.size(v_list)
+                current_num = 0
+                if sz > 0 {
+                    last_v_ptr = list.get_raw(v_list, sz - 1)
+                    last_v = last_v_ptr as *Version
+                    current_num = last_v.num
+                }
+                if current_num != opts.if_version {
+                    reply_to ! PutResultErr { err: "CAS failed", context: context }
+                    return
+                }
+            }
+
+            version_num = opts.log_index
+            if version_num == 0 {
+                e_total_versions = e_total_versions + 1
+                version_num = e_total_versions
+            }
+
+            p = malloc(64)
+            v_p = p as *Version
+            v_p.num = version_num
+            v_p.val = string.copy(val)
+            v_p.ts = os.now_utc_iso8601()
+            v_p.txn_id = 0
+            v_p.is_deleted = false
+
+            list.add(v_list, p)
+            e_total_versions = e_total_versions + 1
+
+            reply_to ! PutResultOk { ver: version_num, applied_at: string.copy(v_p.ts), context: context }
+        }
+
+        Get(key, opts, reply_to, context) -> {
+            v_list = map.get_raw(e_data, key)
+            if v_list == null {
+                reply_to ! GetResultOk { res_val: GetResult { value: "", version: 0, written_at: "", from_node: string.copy(e_node_id), is_stale: false, lag_ms: 0 }, context: context }
+                return
+            }
+
+            sz = list.size(v_list)
+            if sz == 0 {
+                reply_to ! GetResultOk { res_val: GetResult { value: "", version: 0, written_at: "", from_node: string.copy(e_node_id), is_stale: false, lag_ms: 0 }, context: context }
+                return
+            }
+
+            best_v_ptr = null
+            if opts.min_version > 0 {
+                idx = sz - 1
+                while idx >= 0 {
+                    cur_p = list.get_raw(v_list, idx)
+                    cur = cur_p as *Version
+                    if cur.num >= opts.min_version && !cur.is_deleted {
+                        best_v_ptr = cur_p
+                        break
+                    }
+                    idx = idx - 1
+                }
+            } else {
+                best_v_ptr = list.get_raw(v_list, sz - 1)
+            }
+
+            if best_v_ptr == null {
+                reply_to ! GetResultOk { res_val: GetResult { value: "", version: 0, written_at: "", from_node: string.copy(e_node_id), is_stale: false, lag_ms: 0 }, context: context }
+                return
+            }
+
+            v_m = best_v_ptr as *Version
+            if v_m.is_deleted {
+                reply_to ! GetResultOk { res_val: GetResult { value: "", version: 0, written_at: "", from_node: string.copy(e_node_id), is_stale: false, lag_ms: 0 }, context: context }
+                return
+            }
+
+            reply_to ! GetResultOk { res_val: GetResult {
+                value: string.copy(v_m.val),
+                version: v_m.num,
+                written_at: string.copy(v_m.ts),
+                from_node: string.copy(e_node_id),
+                is_stale: false,
+                lag_ms: 0
+            }, context: context }
+        }
+
+        Delete(key, opts, reply_to, context) -> {
+            v_list = map.get_raw(e_data, key)
+            if v_list == null {
+                v_list = list.new()
+                map.put(e_data, key, v_list)
+                list.add(e_keys, string.copy(key))
+            }
+
+            if opts.if_version != 0 {
+                sz = list.size(v_list)
+                current_num = 0
+                if sz > 0 {
+                    last_v_ptr = list.get_raw(v_list, sz - 1)
+                    last_v = last_v_ptr as *Version
+                    current_num = last_v.num
+                }
+                if current_num != opts.if_version {
+                    reply_to ! DeleteResultErr { err: "CAS failed", context: context }
+                    return
+                }
+            }
+
+            e_total_versions = e_total_versions + 1
+            version_num = e_total_versions
+
+            p = malloc(64)
+            v_p = p as *Version
+            v_p.num = version_num
+            v_p.val = ""
+            v_p.ts = os.now_utc_iso8601()
+            v_p.txn_id = 0
+            v_p.is_deleted = true
+
+            list.add(v_list, p)
+            reply_to ! DeleteResultOk { context: context }
+        }
+
+        StatsRequest(reply_to) -> {
+            st = EngineStats{
+                total_keys: e_total_keys,
+                total_versions: e_total_versions,
+                oldest_version: e_oldest_version,
+                gc_cycles_total: e_gc_cycles_total,
+                bytes_total: e_bytes_total
+            }
+            reply_to ! StatsResponse { stats: st }
+        }
+
+        GCRequest(horizon, reply_to) -> {
+            e_gc_horizon = horizon
+            collected = 0
+
+            num_keys = list.size(e_keys)
+            k_idx = 0
+            while k_idx < num_keys {
+                key_p = list.get_raw(e_keys, k_idx)
+                key_s = string.to_cstr(key_p)
+                v_list = map.get_raw(e_data, key_s)
+                if v_list != null {
+                    sz = list.size(v_list)
+                    if sz > 1 {
+                        new_list = list.new()
+                        l_idx = 0
+                        while l_idx < sz {
+                            v_ptr = list.get_raw(v_list, l_idx)
+                            v_v = v_ptr as *Version
+                            is_latest = (l_idx == (sz - 1))
+                            if is_latest || v_v.num >= horizon {
+                                list.add(new_list, v_ptr)
+                            } else {
+                                collected = collected + 1
+                            }
+                            l_idx = l_idx + 1
+                        }
+                        map.put(e_data, key_s, new_list)
+                        list.free(v_list)
+                    }
+                }
+                k_idx = k_idx + 1
+            }
+
+            e_total_versions = e_total_versions - collected
+            e_gc_cycles_total = e_gc_cycles_total + 1
+            reply_to ! GCResponse { collected: collected, bytes_freed: 0 }
+        }
+
+        SnapshotRequest(reply_to) -> {
+            root = json.create_object()
+            json.object_set(root, "version", json.create_number(e_gc_horizon))
+
+            entries_arr = json.create_array()
+            json.object_set(root, "entries", entries_arr)
+
+            num_keys = list.size(e_keys)
+            k_idx = 0
+            max_ver = e_gc_horizon
+
+            while k_idx < num_keys {
+                key_p = list.get_raw(e_keys, k_idx)
+                key_s = string.to_cstr(key_p)
+                v_list = map.get_raw(e_data, key_s)
+                if v_list != null {
+                    sz = list.size(v_list)
+                    if sz > 0 {
+                        last_v_ptr = list.get_raw(v_list, sz - 1)
+                        last_v = last_v_ptr as *Version
+                        if !last_v.is_deleted {
+                            obj = json.create_object()
+                            json.object_set(obj, "key", json.create_string(key_s))
+                            json.object_set(obj, "value", json.create_string(last_v.val))
+                            json.object_set(obj, "version", json.create_number(last_v.num))
+                            json.object_set(obj, "timestamp", json.create_string(last_v.ts))
+                            json.array_add(entries_arr, obj)
+
+                            if last_v.num > max_ver {
+                                max_ver = last_v.num
+                            }
+                        }
+                    }
+                }
+                k_idx = k_idx + 1
+            }
+
+            json.object_set(root, "version", json.create_number(max_ver))
+            data_str, _ = json.stringify(root)
+            json.free(root)
+
+            reply_to ! SnapshotResponse { data: data_str, version: max_ver }
+        }
+
+        ApplySnapshot(data, reply_to) -> {
+            parse_res, err_parse = json.parse(data)
+            if err_parse != "" { return }
+
+            // Clear existing
+            map.free(e_data)
+            list.free(e_keys)
+            e_data = map.new()
+            e_keys = list.new()
+            e_total_keys = 0
+            e_total_versions = 0
+
+            v_val_snap, _ = json.object_get(parse_res, "version")
+            e_gc_horizon = json.get_int(v_val_snap)
+
+            entries_val_snap, _ = json.object_get(parse_res, "entries")
+            num_entries_snap = json.array_size(entries_val_snap)
+
+            i_snap = 0
+            while i_snap < num_entries_snap {
+                obj_snap, _ = json.array_get(entries_val_snap, i_snap)
+                k_v_snap, _ = json.object_get(obj_snap, "key")
+                v_v_snap, _ = json.object_get(obj_snap, "value")
+                vn_v_snap, _ = json.object_get(obj_snap, "version")
+                ts_v_snap, _ = json.object_get(obj_snap, "timestamp")
+
+                key_raw, _ = json.get_string(k_v_snap)
+                val_raw, _ = json.get_string(v_v_snap)
+                ver_num = json.get_int(vn_v_snap)
+                ts_raw, _ = json.get_string(ts_v_snap)
+
+                v_list_new = list.new()
+                p_new = malloc(64)
+                v_p_new = p_new as *Version
+                v_p_new.num = ver_num
+                v_p_new.val = string.copy(val_raw)
+                v_p_new.ts = string.copy(ts_raw)
+                v_p_new.txn_id = 0
+                v_p_new.is_deleted = false
+
+                list.add(v_list_new, p_new)
+                map.put(e_data, key_raw, v_list_new)
+                list.add(e_keys, string.copy(key_raw))
+
+                e_total_keys = e_total_keys + 1
+                e_total_versions = e_total_versions + 1
+                i_snap = i_snap + 1
+            }
+            json.free(parse_res)
+            reply_to ! ApplySnapshotOk {}
+        }
+    }
+}
+
+// --- Test Runner ---
+
+message Start {}
+
+actor TestRunner {
+    state engine = null
+    state phase = 0
+
+    receive {
+        Start() -> {
+            println("Running Store Tests...")
+            engine = spawn(MVCCActor())
+            engine ! Init { node_id: "node-1" }
+
+            opts = PutOptions { ttl_ms: 0, if_version: 0, consistency: CONSISTENCY_EVENTUAL, log_index: 0 }
+            engine ! Put { key: "key1", val: "value1", opts: opts, reply_to: self, context: 0 }
+            phase = 1
+        }
+
+        PutResultOk(ver, applied_at, context) -> {
+            if phase == 1 {
+                println("PASS: Put successful (ver=${ver})")
+                get_opts = GetOptions { consistency: CONSISTENCY_EVENTUAL, min_version: 0, session_token: "" }
+                engine ! Get { key: "key1", opts: get_opts, reply_to: self, context: 0 }
+                phase = 2
+            } else if phase == 3 {
+                println("PASS: CAS Put successful (ver=${ver})")
+                opts_cas_fail = PutOptions { ttl_ms: 0, if_version: 1, consistency: CONSISTENCY_EVENTUAL, log_index: 0 }
+                engine ! Put { key: "key1", val: "value1-fail", opts: opts_cas_fail, reply_to: self, context: 0 }
+                phase = 4
+            } else {
+                println("FAIL: Unexpected PutResultOk in phase ${phase}")
+                exit(1)
+            }
+        }
+
+        GetResultOk(res_val, context) -> {
+            if phase == 2 {
+                if res_val.value == "value1" {
+                    println("PASS: Get successful")
+                } else {
+                    println("FAIL: Expected value1, got ${res_val.value}")
+                    exit(1)
+                }
+                opts_cas = PutOptions { ttl_ms: 0, if_version: 1, consistency: CONSISTENCY_EVENTUAL, log_index: 0 }
+                engine ! Put { key: "key1", val: "value1-updated", opts: opts_cas, reply_to: self, context: 0 }
+                phase = 3
+            } else if phase == 6 {
+                if res_val.value == "" {
+                    println("PASS: Get after delete returned empty")
+                } else {
+                    println("FAIL: Expected empty after delete, got ${res_val.value}")
+                    exit(1)
+                }
+
+                // Test Snapshot
+                engine ! SnapshotRequest { reply_to: self }
+                phase = 7
+            } else if phase == 9 {
+                if res_val.value == "value-snap" {
+                    println("PASS: Get after apply snapshot successful")
+                } else {
+                    println("FAIL: Expected value-snap, got ${res_val.value}")
+                    exit(1)
+                }
+                println("All Store Tests PASSED")
+                exit(0)
+            } else {
+                println("FAIL: Unexpected GetResultOk in phase ${phase}")
+                exit(1)
+            }
+        }
+
+        PutResultErr(err, context) -> {
+            if phase == 4 {
+                println("PASS: CAS Put failed as expected: ${err}")
+                del_opts = DeleteOptions { if_version: 0, consistency: CONSISTENCY_EVENTUAL }
+                engine ! Delete { key: "key1", opts: del_opts, reply_to: self, context: 0 }
+                phase = 5
+            } else {
+                println("FAIL: PutResultErr in phase ${phase}: ${err}")
+                exit(1)
+            }
+        }
+
+        DeleteResultOk(context) -> {
+            if phase == 5 {
+                println("PASS: Delete successful")
+                get_opts = GetOptions { consistency: CONSISTENCY_EVENTUAL, min_version: 0, session_token: "" }
+                engine ! Get { key: "key1", opts: get_opts, reply_to: self, context: 0 }
+                phase = 6
+            } else {
+                println("FAIL: Unexpected DeleteResultOk in phase ${phase}")
+                exit(1)
+            }
+        }
+
+        SnapshotResponse(data, version) -> {
+            if phase == 7 {
+                println("PASS: Snapshot successful (ver=${version})")
+                // Apply a fake snapshot
+                snap_data = "{\"version\":10,\"entries\":[{\"key\":\"s1\",\"value\":\"value-snap\",\"version\":10,\"timestamp\":\"2024-01-01T00:00:00Z\"}]}"
+                engine ! ApplySnapshot { data: snap_data, reply_to: self }
+                phase = 8
+            }
+        }
+
+        ApplySnapshotOk() -> {
+            if phase == 8 {
+                println("PASS: ApplySnapshot successful")
+                get_opts = GetOptions { consistency: CONSISTENCY_EVENTUAL, min_version: 0, session_token: "" }
+                engine ! Get { key: "s1", opts: get_opts, reply_to: self, context: 0 }
+                phase = 9
+            }
+        }
+
+        _ -> {
+            println("FAIL: Unexpected message type")
+            exit(1)
+        }
+    }
+}
+
+main() {
+    runner = spawn(TestRunner())
+    runner ! Start {}
+
+    sleep(2000)
+    println("Test timed out")
+    exit(1)
+}

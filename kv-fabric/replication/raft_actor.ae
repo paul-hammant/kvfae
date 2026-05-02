@@ -1,0 +1,72 @@
+// kv-fabric/replication/raft_actor.ae
+
+import std.collections
+import std.string
+import std.os
+import std.list
+import std.map
+import std.math
+
+struct LogEntry {
+    term: long,
+    index: long,
+    data: string
+}
+
+message RaftInit { node_id: string, is_leader: bool }
+message RaftStatusRequest { reply_to: ptr, context: ptr }
+message RaftStatusResponse { applied_index: long, commit_index: long, is_leader: bool, leader_id: string, context: ptr }
+message RaftConfirmLeadership { reply_to: ptr, context: ptr }
+message RaftConfirmOk { context: ptr }
+message RaftConfirmErr { err: string, context: ptr }
+message RaftPropose { data: string, reply_to: ptr, context: ptr }
+message RaftProposeOk { index: long, context: ptr }
+
+actor RaftActor {
+    state raft_node_id = ""
+    state raft_is_leader = false
+    state raft_applied_index = 0
+    state raft_commit_index = 0
+    state raft_current_term = 1
+    state raft_leader_id = ""
+
+    receive {
+        RaftInit(id, leader_flag) -> {
+            raft_node_id = string.copy(id)
+            raft_is_leader = leader_flag
+            if raft_is_leader == true {
+                raft_leader_id = string.copy(raft_node_id)
+            }
+        }
+
+        RaftStatusRequest(reply_to, context) -> {
+            reply_to ! RaftStatusResponse {
+                applied_index: raft_applied_index,
+                commit_index: raft_commit_index,
+                is_leader: raft_is_leader,
+                leader_id: string.copy(raft_leader_id),
+                context: context
+            }
+        }
+
+        RaftConfirmLeadership(reply_to, context) -> {
+            if raft_is_leader == true {
+                reply_to ! RaftConfirmOk { context: context }
+            } else {
+                reply_to ! RaftConfirmErr { err: "not leader", context: context }
+            }
+        }
+
+        RaftPropose(data, reply_to, context) -> {
+            if raft_is_leader == false {
+                reply_to ! RaftConfirmErr { err: "not leader", context: context }
+                return
+            }
+
+            raft_commit_index = raft_commit_index + 1
+            raft_applied_index = raft_applied_index + 1
+
+            reply_to ! RaftProposeOk { index: raft_commit_index, context: context }
+        }
+    }
+}

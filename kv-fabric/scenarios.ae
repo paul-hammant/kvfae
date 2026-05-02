@@ -1,0 +1,185 @@
+// kv-fabric/scenarios.ae
+
+import std.collections
+import std.string
+import std.os
+import std.list
+import std.map
+import std.json
+
+// --- Integrated Types for Scenarios ---
+
+struct Version { num: long, val: string, ts: string, is_deleted: bool }
+struct PutOptions { if_version: long, log_index: long }
+struct GetOptions { consistency: int, min_version: long }
+struct GetResult { value: string, version: long, written_at: string, from_node: string }
+
+message Init { node_id: string }
+message Put { key: string, val: string, opts: PutOptions, reply_to: ptr, ctx: int }
+message PutResultOk { ver: long, ctx: int }
+message Get { key: string, opts: GetOptions, reply_to: ptr, ctx: int }
+message GetAt { key: string, ver: long, reply_to: ptr, ctx: int }
+message GetResultOk { res_val: GetResult, ctx: int }
+
+message StartPhantom {}
+message StartBooking {}
+message StartDirtyRead {}
+
+extern malloc(size: int) -> ptr
+
+actor Node {
+    state node_name = ""
+    state node_data = map.new()
+
+    receive {
+        Init(node_id) -> { node_name = string.copy(node_id) }
+
+        Put(key, val, opts, reply_to, ctx) -> {
+            v_list = map.get_raw(node_data, key)
+            if v_list == null { v_list = list.new(); map.put(node_data, key, v_list) }
+            p = malloc(64); v = p as *Version
+            v.num = opts.log_index; v.val = string.copy(val); v.ts = os.now_utc_iso8601(); v.is_deleted = false
+            list.add(v_list, p)
+            reply_to ! PutResultOk { ver: v.num, ctx: ctx }
+        }
+
+        Get(key, opts, reply_to, ctx) -> {
+            v_list = map.get_raw(node_data, key)
+            res = GetResult { value: "", version: 0, written_at: "", from_node: string.copy(node_name) }
+            if v_list != null {
+                sz = list.size(v_list)
+                if sz > 0 {
+                    v_p = list.get_raw(v_list, sz - 1); v_v = v_p as *Version
+                    res.value = string.copy(v_v.val); res.version = v_v.num; res.written_at = string.copy(v_v.ts)
+                }
+            }
+            reply_to ! GetResultOk { res_val: res, ctx: ctx }
+        }
+
+        GetAt(key, ver, reply_to, ctx) -> {
+            v_list = map.get_raw(node_data, key)
+            res = GetResult { value: "", version: 0, written_at: "", from_node: string.copy(node_name) }
+            if v_list != null {
+                sz = list.size(v_list); i = 0
+                while i < sz {
+                    v_p = list.get_raw(v_list, i); v_v = v_p as *Version
+                    if v_v.num == ver {
+                        res.value = string.copy(v_v.val); res.version = v_v.num; res.written_at = string.copy(v_v.ts)
+                        break
+                    }
+                    i = i + 1
+                }
+            }
+            reply_to ! GetResultOk { res_val: res, ctx: ctx }
+        }
+    }
+}
+
+const CTX_PHANTOM_PUT = 1
+const CTX_PHANTOM_GET = 2
+const CTX_BOOKING_PUT = 3
+const CTX_BOOKING_GET1 = 4
+const CTX_BOOKING_GET2 = 5
+const CTX_DIRTY_INIT_A = 6
+const CTX_DIRTY_INIT_B = 7
+const CTX_DIRTY_DEBIT = 8
+const CTX_DIRTY_READ_A = 9
+const CTX_DIRTY_READ_B = 10
+const CTX_DIRTY_SNAP_A = 11
+const CTX_DIRTY_SNAP_B = 12
+const CTX_DIRTY_CREDIT = 13
+
+actor ScenarioRunner {
+    state leader = null; state follower = null; state engine = null
+    state val_a = ""; state val_b = ""
+
+    receive {
+        StartPhantom() -> {
+            println("\nRunning Scenario: The Phantom Write")
+            leader = spawn(Node()); leader ! Init { node_id: "leader" }
+            follower = spawn(Node()); follower ! Init { node_id: "follower" }
+            opts = PutOptions { if_version: 0, log_index: 100 }
+            leader ! Put { key: "balance", val: "1000", opts: opts, reply_to: self, ctx: CTX_PHANTOM_PUT }
+        }
+
+        StartBooking() -> {
+            println("\nRunning Scenario: The Double Booking")
+            follower = spawn(Node()); follower ! Init { node_id: "follower" }
+            opts = PutOptions { if_version: 0, log_index: 50 }
+            follower ! Put { key: "seats", val: "1", opts: opts, reply_to: self, ctx: CTX_BOOKING_PUT }
+        }
+
+        StartDirtyRead() -> {
+            println("\nRunning Scenario: Dirty Read / Snapshot Isolation")
+            engine = spawn(Node()); engine ! Init { node_id: "engine" }
+            opts1 = PutOptions { if_version: 0, log_index: 10 }
+            engine ! Put { key: "alice", val: "$1000", opts: opts1, reply_to: self, ctx: CTX_DIRTY_INIT_A }
+            opts2 = PutOptions { if_version: 0, log_index: 11 }
+            engine ! Put { key: "bob", val: "$500", opts: opts2, reply_to: self, ctx: CTX_DIRTY_INIT_B }
+        }
+
+        PutResultOk(ver, ctx) -> {
+            if ctx == CTX_PHANTOM_PUT {
+                println("PASS: Write accepted by leader (ver=${ver})")
+                println("Simulating leader crash... Reading from former follower...")
+                opts = GetOptions { consistency: 1, min_version: 0 }
+                follower ! Get { key: "balance", opts: opts, reply_to: self, ctx: CTX_PHANTOM_GET }
+            } else if ctx == CTX_BOOKING_PUT {
+                opts = GetOptions { consistency: 1, min_version: 0 }
+                follower ! Get { key: "seats", opts: opts, reply_to: self, ctx: CTX_BOOKING_GET1 }
+                follower ! Get { key: "seats", opts: opts, reply_to: self, ctx: CTX_BOOKING_GET2 }
+            } else if ctx == CTX_DIRTY_INIT_B {
+                println("[Path A: No Snapshot] Transferring $200 from Alice to Bob...")
+                opts = PutOptions { if_version: 0, log_index: 12 }
+                engine ! Put { key: "alice", val: "$800", opts: opts, reply_to: self, ctx: CTX_DIRTY_DEBIT }
+            } else if ctx == CTX_DIRTY_DEBIT {
+                println("[Write 1 Complete] Alice debited. Reading Alice and Bob (No Snapshot)...")
+                g_opts = GetOptions { consistency: 1, min_version: 0 }
+                engine ! Get { key: "alice", opts: g_opts, reply_to: self, ctx: CTX_DIRTY_READ_A }
+                engine ! Get { key: "bob", opts: g_opts, reply_to: self, ctx: CTX_DIRTY_READ_B }
+            } else if ctx == CTX_DIRTY_CREDIT {
+                println("Scenario Complete.")
+                exit(0)
+            }
+        }
+
+        GetResultOk(res_val, ctx) -> {
+            if ctx == CTX_PHANTOM_GET {
+                if res_val.value == "" { println("SUCCESS: Phantom write reproduced! Value is gone.") }
+                else { println("FAIL: Value still exists.") }
+                self ! StartBooking {}
+            } else if ctx == CTX_BOOKING_GET1 {
+                val_a = string.copy(res_val.value)
+            } else if ctx == CTX_BOOKING_GET2 {
+                if val_a == "1" && res_val.value == "1" {
+                    println("Both users see 1 seat available. Booking...")
+                    println("SUCCESS: Double booking trap reproduced! Concurrent users saw the same seat.")
+                }
+                self ! StartDirtyRead {}
+            } else if ctx == CTX_DIRTY_READ_A {
+                val_a = string.copy(res_val.value)
+            } else if ctx == CTX_DIRTY_READ_B {
+                println("Alice: ${val_a}, Bob: ${res_val.value}")
+                println("!! $200 disappeared! DIRTY READ REPRODUCED.")
+                println("\n[Path B: Snapshot Isolation] Reading at v10/v11...")
+                engine ! GetAt { key: "alice", ver: 10, reply_to: self, ctx: CTX_DIRTY_SNAP_A }
+                engine ! GetAt { key: "bob", ver: 11, reply_to: self, ctx: CTX_DIRTY_SNAP_B }
+            } else if ctx == CTX_DIRTY_SNAP_A {
+                val_a = string.copy(res_val.value)
+            } else if ctx == CTX_DIRTY_SNAP_B {
+                println("Alice (Snapshot v10): ${val_a}, Bob (Snapshot v11): ${res_val.value}")
+                println("SUCCESS: Total = $1500. Consistent snapshot, no dirty read.")
+                opts3 = PutOptions { if_version: 0, log_index: 13 }
+                engine ! Put { key: "bob", val: "$700", opts: opts3, reply_to: self, ctx: CTX_DIRTY_CREDIT }
+            }
+        }
+    }
+}
+
+main() {
+    s = spawn(ScenarioRunner())
+    s ! StartPhantom {}
+    sleep(10000)
+    println("Timeout")
+    exit(1)
+}

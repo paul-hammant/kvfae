@@ -1,0 +1,66 @@
+// consistency/mode.ae
+
+import std.collections
+import std.string
+import std.list
+import std.map
+
+import store.engine
+
+struct ErrNotCaughtUp {
+    mode: string,
+    required_version: long,
+    current_version: long
+}
+
+message ConsistencyGet { key: string, opts: GetOptions, reply_to: ptr }
+message ConsistencyResultOk { res: GetResult }
+message ConsistencyResultErr { err: string }
+message ConsistencyResultNotCaughtUp { details: ErrNotCaughtUp }
+
+// The Router will be an actor that holds references to other reader actors.
+
+actor ConsistencyRouter {
+    state strong_reader = null
+    state eventual_reader = null
+    state ryw_reader = null
+    state monotonic_reader = null
+
+    receive {
+        Init(strong, eventual, ryw, monotonic) -> {
+            strong_reader = strong
+            eventual_reader = eventual
+            ryw_reader = ryw
+            monotonic_reader = monotonic
+        }
+
+        ConsistencyGet(key, opts, reply_to) -> {
+            match opts.consistency {
+                CONSISTENCY_STRONG -> {
+                    strong_reader ! ConsistencyGet { key: key, opts: opts, reply_to: reply_to }
+                }
+                CONSISTENCY_EVENTUAL -> {
+                    eventual_reader ! ConsistencyGet { key: key, opts: opts, reply_to: reply_to }
+                }
+                CONSISTENCY_READ_YOUR_WRITES -> {
+                    if ryw_reader != null {
+                        ryw_reader ! ConsistencyGet { key: key, opts: opts, reply_to: reply_to }
+                    } else {
+                        reply_to ! ConsistencyResultErr { err: "read-your-writes: not yet registered" }
+                    }
+                }
+                CONSISTENCY_MONOTONIC -> {
+                    if monotonic_reader != null {
+                        monotonic_reader ! ConsistencyGet { key: key, opts: opts, reply_to: reply_to }
+                    } else {
+                        reply_to ! ConsistencyResultErr { err: "monotonic: not yet registered" }
+                    }
+                }
+                _ -> {
+                    // Fallback to strong
+                    strong_reader ! ConsistencyGet { key: key, opts: opts, reply_to: reply_to }
+                }
+            }
+        }
+    }
+}
