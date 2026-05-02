@@ -1,0 +1,141 @@
+// kv-fabric/benchmark.ae
+
+import std.collections
+import std.string
+import std.os
+import std.list
+import std.map
+
+// --- Benchmark Integrated System ---
+
+struct Version { num: long, val: string, ts: string, is_deleted: bool }
+struct PutOptions { log_index: long }
+struct GetOptions { consistency: int, min_version: long }
+struct GetResult { value: string, version: long, written_at: string, from_node: string, is_stale: bool }
+
+message Init { node_id: string }
+message Put { key: string, val: string, opts: PutOptions, reply_to: ptr, ctx: int }
+message PutResultOk { ver: long, ctx: int }
+message Get { key: string, opts: GetOptions, reply_to: ptr, ctx: int }
+message GetResultOk { res_val: GetResult, ctx: int }
+
+extern malloc(size: int) -> ptr
+
+actor Node {
+    state node_name = ""
+    state node_data = map.new()
+
+    receive {
+        Init(node_id) -> { node_name = string.copy(node_id) }
+
+        Put(key, val, opts, reply_to, ctx) -> {
+            v_list = map.get_raw(node_data, key)
+            if v_list == null { v_list = list.new(); map.put(node_data, key, v_list) }
+            p = malloc(64); v = p as *Version
+            v.num = opts.log_index; v.val = string.copy(val); v.ts = os.now_utc_iso8601(); v.is_deleted = false
+            list.add(v_list, p)
+            reply_to ! PutResultOk { ver: v.num, ctx: ctx }
+        }
+
+        Get(key, opts, reply_to, ctx) -> {
+            v_list = map.get_raw(node_data, key)
+            res = GetResult { value: "", version: 0, written_at: "", from_node: string.copy(node_name), is_stale: false }
+            if v_list != null {
+                sz = list.size(v_list)
+                if sz > 0 {
+                    v_p = list.get_raw(v_list, sz - 1); v_v = v_p as *Version
+                    res.value = string.copy(v_v.val); res.version = v_v.num; res.written_at = string.copy(v_v.ts)
+                }
+            }
+            reply_to ! GetResultOk { res_val: res, ctx: ctx }
+        }
+    }
+}
+
+// --- Benchmark Runner ---
+
+message InitWorker { node_ref: ptr, parent_ref: ptr }
+message StartWork { mode: string, ops_target: int }
+message DoOp { mode: string }
+message WorkerDone { ops: int }
+
+actor Benchworker {
+    state node = null
+    state total_ops = 0
+    state target_ops = 0
+    state parent = null
+
+    receive {
+        InitWorker(node_ref, parent_ref) -> {
+            node = node_ref
+            parent = parent_ref
+        }
+
+        StartWork(mode, ops_target) -> {
+            target_ops = ops_target
+            self ! DoOp { mode: mode }
+        }
+
+        DoOp(mode) -> {
+            if total_ops >= target_ops {
+                parent ! WorkerDone { ops: total_ops }
+                return
+            }
+            opts = GetOptions { consistency: 1, min_version: 0 }
+            node ! Get { key: "key:0000", opts: opts, reply_to: self, ctx: 1 }
+        }
+
+        GetResultOk(res_val, ctx) -> {
+            total_ops = total_ops + 1
+            self ! DoOp { mode: "eventual" }
+        }
+    }
+}
+
+message RunOnce { mode: string, concurrency: int }
+
+actor BenchRunner {
+    state node = null
+    state finished_workers = 0
+    state total_ops_acc = 0
+    state target_workers = 0
+
+    receive {
+        RunOnce(mode, concurrency) -> {
+            println("Benchmarking mode=${mode}, concurrency=${concurrency} (Target: 100,000 ops)...")
+            node = spawn(Node()); node ! Init { node_id: "bench-node" }
+            p_opts = PutOptions { log_index: 1 }
+            node ! Put { key: "key:0000", val: "bench-value", opts: p_opts, reply_to: self, ctx: 99 }
+        }
+
+        PutResultOk(ver, ctx) -> {
+            if ctx == 99 {
+                target_workers = 8
+                i = 0
+                while i < target_workers {
+                    w = spawn(Benchworker())
+                    w ! InitWorker { node_ref: node, parent_ref: self }
+                    w ! StartWork { mode: "eventual", ops_target: 12500 }
+                    i = i + 1
+                }
+            }
+        }
+
+        WorkerDone(ops) -> {
+            total_ops_acc = total_ops_acc + ops
+            finished_workers = finished_workers + 1
+            if finished_workers == target_workers {
+                println("Benchmark Finished: ${total_ops_acc} ops completed.")
+                exit(0)
+            }
+        }
+    }
+}
+
+main() {
+    b = spawn(BenchRunner())
+    b ! RunOnce { mode: "eventual", concurrency: 8 }
+    sleep(15000)
+    println("Timeout")
+    exit(1)
+}
